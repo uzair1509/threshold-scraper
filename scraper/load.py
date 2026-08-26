@@ -1,0 +1,260 @@
+"""
+Threshold records -> Supabase.
+
+Runs with the service_role key, which bypasses RLS. That is correct here
+(this is a trusted local script writing reference data) and catastrophic
+anywhere near a browser.
+
+Everything is idempotent: re-running the whole scraper produces the same
+database, so a crash halfway through costs you nothing.
+
+NOTE ON SYLLABUS THRESHOLDS
+---------------------------
+Syllabus boundaries are published per COMBINATION of components sat, not
+per subject. 9709 M/J 2026 has a* at 222 for '12, 32, 42, 52' and 234 for
+'13, 33, 53, 63'. Any upsert keyed on (syllabus, session, grade) alone
+collapses ten combinations into six rows and keeps whichever wrote last —
+silently, with plausible numbers. The conflict target below therefore
+includes `components`, and the matching database constraint must too.
+"""
+
+import os
+from collections import defaultdict
+
+from supabase import create_client
+
+_url = os.environ.get("SUPABASE_URL")
+_key = os.environ.get("SUPABASE_SERVICE_KEY")
+
+if not _url or not _key:
+    raise SystemExit(
+        "Set SUPABASE_URL and SUPABASE_SERVICE_KEY in your environment.\n"
+        "The service key is in Settings > API. Never commit it."
+    )
+
+sb = create_client(_url, _key)
+
+
+# --- id lookups, cached ------------------------------------------------
+
+_session_ids: dict[tuple[str, int], int] = {}
+_component_ids: dict[tuple[str, str], int] = {}
+
+
+def session_id(series: str, year: int) -> int:
+    key = (series, year)
+    if key not in _session_ids:
+        r = (sb.table("exam_sessions").select("id")
+             .eq("series", series).eq("year", year).execute())
+        if not r.data:
+            raise KeyError(f"No exam_session for {series} {year}")
+        _session_ids[key] = r.data[0]["id"]
+    return _session_ids[key]
+
+
+def component_id(syllabus_code: str, component_code: str) -> int | None:
+    key = (syllabus_code, component_code)
+    if key not in _component_ids:
+        r = (sb.table("components").select("id")
+             .eq("syllabus_code", syllabus_code)
+             .eq("component_code", component_code).execute())
+        _component_ids[key] = r.data[0]["id"] if r.data else None
+    return _component_ids[key]
+
+
+# --- writes ------------------------------------------------------------
+
+def ensure_components(rows) -> int:
+    """Create any component the PDFs mention but the DB lacks.
+
+    The PDFs are authoritative for max_raw_mark — that's why components
+    sourced this way land with verified = true, while the seeded guesses
+    stay false until checked.
+
+    max_weighted_mark is deliberately NOT set here. A component's raw
+    maximum is not its contribution to the weighted syllabus total: a
+    75-mark P1 does not carry 75 of the 250. Writing the raw max into
+    that column would make it look populated while being wrong, which is
+    worse than leaving it null.
+    """
+    wanted = {}
+    for r in rows:
+        wanted[(r.syllabus_code, r.component_code)] = r.max_raw_mark
+
+    payload = []
+    for (syl, comp), max_mark in wanted.items():
+        if component_id(syl, comp) is not None:
+            continue
+        paper = int(comp[0])
+        variant = int(comp[1]) if len(comp) > 1 else None
+        payload.append({
+            "syllabus_code": syl,
+            "component_code": comp,
+            "paper_number": paper,
+            "variant": variant,
+            "name": f"Paper {paper}" + (f" variant {variant}" if variant else ""),
+            "max_raw_mark": max_mark,
+            "verified": True,
+        })
+
+    if payload:
+        sb.table("components").upsert(
+            payload, on_conflict="syllabus_code,component_code"
+        ).execute()
+        _component_ids.clear()
+
+    return len(payload)
+
+
+def verify_max_raw_marks(rows) -> int:
+    """Correct seeded guesses against the PDFs, and flag disagreements.
+
+    Components seeded by hand carry verified = false and a guessed
+    max_raw_mark. The PDFs are authoritative, so where they differ the
+    PDF wins — but a difference is worth printing, because it usually
+    means the seed was wrong about which paper is which.
+    """
+    wanted = {}
+    for r in rows:
+        wanted[(r.syllabus_code, r.component_code)] = r.max_raw_mark
+
+    updated = 0
+    for (syl, comp), max_mark in wanted.items():
+        r = (sb.table("components")
+             .select("id, max_raw_mark, verified")
+             .eq("syllabus_code", syl)
+             .eq("component_code", comp).execute())
+        if not r.data:
+            continue
+        row = r.data[0]
+        if row.get("verified") and row.get("max_raw_mark") == max_mark:
+            continue
+        if row.get("max_raw_mark") not in (None, max_mark):
+            print(f"  ! {syl}/{comp}: seeded max {row['max_raw_mark']}, "
+                  f"PDF says {max_mark} — using the PDF")
+        (sb.table("components")
+         .update({"max_raw_mark": max_mark, "verified": True})
+         .eq("id", row["id"]).execute())
+        updated += 1
+
+    return updated
+
+
+def load_component_thresholds(rows) -> int:
+    payload = []
+    skipped = 0
+
+    for r in rows:
+        cid = component_id(r.syllabus_code, r.component_code)
+        if cid is None:
+            skipped += 1
+            continue
+        payload.append({
+            "component_id": cid,
+            "session_id": session_id(r.series, r.year),
+            "grade": r.grade,
+            "raw_mark": r.raw_mark,
+        })
+
+    if skipped:
+        print(f"  ! {skipped} rows had no matching component")
+
+    for chunk in _chunks(payload, 500):
+        sb.table("component_thresholds").upsert(
+            chunk, on_conflict="component_id,session_id,grade"
+        ).execute()
+
+    return len(payload)
+
+
+def load_syllabus_thresholds(rows) -> int:
+    """Upsert keyed on the COMBINATION as well as the session and grade.
+
+    Requires this constraint on the table:
+
+        alter table syllabus_thresholds
+          add constraint syllabus_thresholds_combination_key
+          unique (syllabus_code, session_id, components, grade);
+
+    and `components` must be NOT NULL — Postgres treats NULLs as distinct
+    in a unique index, so a nullable column gives no protection.
+    """
+    payload = [{
+        "syllabus_code": r.syllabus_code,
+        "session_id": session_id(r.series, r.year),
+        "components": r.components,
+        "grade": r.grade,
+        "weighted_mark": r.weighted_mark,
+        "max_weighted_mark": r.max_weighted_mark,
+        "level": r.level,
+        "option_code": r.option_code,
+    } for r in rows]
+
+    _assert_no_collisions(payload)
+
+    for chunk in _chunks(payload, 500):
+        sb.table("syllabus_thresholds").upsert(
+            chunk, on_conflict="syllabus_code,session_id,components,grade"
+        ).execute()
+
+    return len(payload)
+
+
+def _assert_no_collisions(payload) -> None:
+    """Two different marks under one key means the key is too coarse.
+
+    This is the check that would have caught the original bug before it
+    reached the database rather than after.
+    """
+    seen: dict[tuple, int] = {}
+    for row in payload:
+        key = (row["syllabus_code"], row["session_id"],
+               row["components"], row["grade"])
+        prior = seen.get(key)
+        if prior is not None and prior != row["weighted_mark"]:
+            raise ValueError(
+                f"Key collision: {key} has both {prior} and "
+                f"{row['weighted_mark']}. The conflict target is too "
+                f"coarse — do not load."
+            )
+        seen[key] = row["weighted_mark"]
+
+
+def coverage_report() -> None:
+    """What you actually have. Run after every load."""
+    r = sb.table("component_thresholds").select(
+        "component_id, components(syllabus_code)"
+    ).execute()
+
+    by_syl = defaultdict(int)
+    for row in r.data:
+        c = row.get("components") or {}
+        by_syl[c.get("syllabus_code", "?")] += 1
+
+    print("\nBoundaries loaded:")
+    for syl, n in sorted(by_syl.items()):
+        print(f"  {syl}: {n}")
+    print(f"  total: {sum(by_syl.values())}")
+
+    s = sb.table("syllabus_thresholds").select(
+        "syllabus_code, level, max_weighted_mark"
+    ).execute()
+
+    print("\nSyllabus rows:")
+    by_level = defaultdict(int)
+    for row in s.data:
+        by_level[(row.get("syllabus_code"), row.get("level"))] += 1
+    for (syl, level), n in sorted(by_level.items(), key=lambda x: (x[0][0] or "", x[0][1] or "")):
+        print(f"  {syl} {level}: {n}")
+
+    # Scale guard: raw component marks must never appear here.
+    maxima = sorted({row.get("max_weighted_mark") for row in s.data if row.get("max_weighted_mark")})
+    print(f"  distinct weighted maxima: {maxima}")
+    if any(m < 90 for m in maxima):
+        print("  ! a maximum below 90 means raw marks leaked into the "
+              "weighted table — investigate before trusting the predictor")
+
+
+def _chunks(seq, n):
+    for i in range(0, len(seq), n):
+        yield seq[i:i + n]

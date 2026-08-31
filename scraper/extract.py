@@ -25,6 +25,7 @@ class RawDoc:
     year: int
     text: str
     tables: list[RawTable]
+    level: str | None = None   # 'A Level' | 'IGCSE' | 'O Level' — picks the grade scale
 
 
 def _clean(cell) -> str:
@@ -33,7 +34,8 @@ def _clean(cell) -> str:
     return " ".join(str(cell).split())
 
 
-def extract(path: str, syllabus_code: str, series: str, year: int) -> RawDoc:
+def extract(path: str, syllabus_code: str, series: str, year: int,
+            level: str | None = None) -> RawDoc:
     text_parts = []
     tables = []
 
@@ -53,6 +55,7 @@ def extract(path: str, syllabus_code: str, series: str, year: int) -> RawDoc:
         year=year,
         text="\n".join(text_parts),
         tables=tables,
+        level=level,
     )
 
 

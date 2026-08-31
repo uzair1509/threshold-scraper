@@ -41,7 +41,14 @@ QUALIFICATIONS = {
 }
 
 # Start narrow. Widen once the parser is proven.
-SYLLABUS_ALLOWLIST = {"9709", "9702", "9701", "9700", "9093"}
+#   A Level: 9709 9702 9701 9700 9093 9708
+#   IGCSE:   0580
+#   O Level: 4024 (Mathematics D) 5070 (Chemistry) 2210 (Computer Science)
+SYLLABUS_ALLOWLIST = {
+    "9709", "9702", "9701", "9700", "9093", "9708",
+    "0580",
+    "4024", "5070", "2210",
+}
 
 CACHE_DIR = "cache"
 REQUEST_DELAY = 1.5      # seconds between requests — be a good citizen

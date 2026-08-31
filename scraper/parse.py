@@ -21,10 +21,21 @@ entirely, and validate hard afterwards. Boundaries are monotonic
 (a >= b >= c >= d >= e) and bounded by the maximum mark — two facts that
 catch essentially every column-misalignment bug that matters.
 
+QUALIFICATION SCALES
+--------------------
+A Level and O Level components run a-e; their syllabus rows run a*-e.
+IGCSE runs two grades wider — components a-g, syllabus a*-g. Which scale
+applies is read off doc.level (threaded through from the collector), not
+guessed from the row, because IGCSE keeps every column present and writes
+a gap marker '-' in the ones outside a paper's range (a Core paper dashes
+A/B, an Extended paper dashes F/G). Those dashes are per-grade gaps: the
+grade is dropped from the output, the row is not.
+
 AS vs A LEVEL
 -------------
 One PDF carries both, and AS has no a*, so an AS syllabus row is one
-value shorter than an A Level one.
+value shorter than an A Level one. This length test is A Level only —
+IGCSE/O Level have no AS and are mapped by column position instead.
 
 Do NOT try to infer the level from the component numbers. The obvious
 rule — "papers 1-3 are AS" — is false for Mathematics, where AS is P1
@@ -98,11 +109,57 @@ class SyllabusThreshold:
 
 GRADES_NO_STAR = ("a", "b", "c", "d", "e")
 GRADES_WITH_STAR = ("a*", "a", "b", "c", "d", "e")
+_IGCSE_COMPONENT_GRADES = ("a", "b", "c", "d", "e", "f", "g")
+_IGCSE_SYLLABUS_GRADES = ("a*", "a", "b", "c", "d", "e", "f", "g")
+
+# No qualification awards a* on an individual component (see the note in
+# every threshold PDF); a* exists only on the syllabus row.
+_COMPONENT_GRADES = {
+    "A Level": GRADES_NO_STAR,
+    "O Level": GRADES_NO_STAR,
+    "IGCSE": _IGCSE_COMPONENT_GRADES,
+}
+_SYLLABUS_GRADES = {
+    "A Level": GRADES_WITH_STAR,
+    "O Level": GRADES_WITH_STAR,
+    "IGCSE": _IGCSE_SYLLABUS_GRADES,
+}
+
+
+def _component_grades(level: str | None) -> tuple[str, ...]:
+    return _COMPONENT_GRADES.get(level or "A Level", GRADES_NO_STAR)
+
+
+def _syllabus_grades(level: str | None) -> tuple[str, ...]:
+    return _SYLLABUS_GRADES.get(level or "A Level", GRADES_WITH_STAR)
+
 
 _COMPONENT_LABEL = re.compile(r"^Component\s+(\d{1,2}[A-Z]?)$", re.IGNORECASE)
 _COMBINATION = re.compile(r"^\d{2}(?:\s*,\s*\d{2})+$")
-_OPTION = re.compile(r"^[A-Z]{2}$")
+# A one-component 'combination' — a single-paper entry route (0580's '50',
+# 9709's AS '50'/'58'/'59'). Ambiguous with a bare maximum-mark cell, so
+# only trusted inside a table already shown to be a syllabus table.
+_SINGLE_COMPONENT = re.compile(r"^\d{2}$")
+# Option codes: 1-3 letters and an optional single trailing digit — AY,
+# CZ, EV, X/Y (O Level Maths D), plus the compound forms BN1, BX2, CQ2,
+# S3, P1. Kept tight on purpose: no all-digit string matches, so a
+# component code or a maximum mark can never be read as an option.
+_OPTION = re.compile(r"^[A-Z]{1,3}\d?$")
+# Some sessions (9701 O/N 2023) write the parent option and its numbered
+# sub-option together: 'AX (AX1)'. The sub-option in the brackets is the
+# identifier — 'AX (AX1)' and 'AX (AX2)' are different combinations.
+_SUBOPTION = re.compile(r"^[A-Z]{1,3}\d?\s*\(([A-Za-z0-9]{1,5})\)$")
 _INT = re.compile(r"^\d{1,3}$")
+
+
+def _option_code(cell: str) -> str | None:
+    """Canonical option token for a first cell, or None if it is not an
+    option code. Accepts 'AY' / 'BN1' as-is and unwraps 'AX (AX1)' to
+    'AX1'."""
+    if _OPTION.match(cell):
+        return cell
+    m = _SUBOPTION.match(cell)
+    return m.group(1) if m else None
 
 # Cambridge marks carried-forward / not-taken cases with these. Silently
 # dropping the marker imports a number that means something else.
@@ -114,6 +171,10 @@ _GAP = {"-", "–", "—", "n/a", "N/A", "N/E", "X"}
 # Sanity bounds. Component papers run 40-125; A Level weighted totals 250.
 _MAX_RAW_RANGE = (10, 200)
 _MAX_WEIGHTED_MIN = 90
+# A one-component 'combination' is a single-paper entry: its weighted
+# maximum is just that paper's raw maximum, legitimately far below the 90
+# a multi-component weighted total never drops beneath.
+_SINGLE_COMPONENT_WEIGHTED_MIN = _MAX_RAW_RANGE[0]
 
 # Observed AS weighted maxima: 100 (9093), 125 (9709), 130 (9700/9701/9702).
 # Anything materially above this in a six-value row is not an AS row.
@@ -150,6 +211,38 @@ def _marks(tokens: list[str], where: str) -> list[int] | None:
     return [int(t) for t in tokens]
 
 
+def _positional_marks(
+    cells: list[str], grades: tuple[str, ...], where: str
+) -> list[tuple[str, int]] | None:
+    """Map grade cells to (grade, mark) pairs by COLUMN POSITION.
+
+    `cells` is the slice after the maximum. A cell is either an integer,
+    a gap marker ('-', 'n/a', ...), or absent (row stops short). Cambridge
+    writes the gap marker in every grade column outside a paper's range —
+    an IGCSE Core paper dashes A/B, an Extended paper dashes F/G — so a
+    dashed column is a per-grade gap: that grade is left out, the row is
+    kept. Footnote markers and anything non-numeric still raise, exactly
+    as in `_marks`.
+
+    Returns None when every grade column is a gap marker (offered, but no
+    boundary of any grade published).
+    """
+    pairs: list[tuple[str, int]] = []
+    for grade, tok in zip(grades, cells):
+        if _FOOTNOTE.search(tok):
+            raise ParseError(
+                f"{where}: footnote marker in {tok!r}. Cambridge flags "
+                f"carried-forward and not-taken cases this way — decide "
+                f"what it means before importing the number."
+            )
+        if tok in _GAP:
+            continue
+        if not _INT.match(tok):
+            raise ParseError(f"{where}: non-numeric cell in {list(cells)!r}")
+        pairs.append((grade, int(tok)))
+    return pairs or None
+
+
 def _check_monotonic(marks: list[int], maximum: int, where: str) -> None:
     if marks[0] > maximum:
         raise ParseError(
@@ -181,6 +274,11 @@ def parse_components(doc) -> list[ComponentThreshold]:
     left to right and the missing tail is simply absent from the output,
     because a gap is data rather than an error.
 
+    IGCSE (and O Level) use the same layout with a wider scale (a-g) and
+    a gap marker in the columns outside a paper's range. `grades` and
+    `_positional_marks` handle both: the column count comes from
+    `doc.level`, and a dashed column drops that one grade, not the row.
+
     Multiple component tables per document is normal — 9709 M/J 2026
     splits components 11-25 onto page 1 and 62-69 onto page 2. We
     accumulate across all tables rather than taking the first match.
@@ -188,6 +286,7 @@ def parse_components(doc) -> list[ComponentThreshold]:
     out: list[ComponentThreshold] = []
     seen: dict[tuple[str, str], int] = {}
     where_doc = f"{doc.syllabus_code} {doc.series} {doc.year}"
+    grades = _component_grades(getattr(doc, "level", None))
 
     for table in doc.tables:
         if not table.rows or max(len(r) for r in table.rows) < 2:
@@ -205,29 +304,37 @@ def parse_components(doc) -> list[ComponentThreshold]:
             code = m.group(1)
             where = f"{where_doc} p{table.page} Component {code}"
 
-            nums = _marks(cells[1:], where)
-            if nums is None:
-                continue  # published gap — data, not an error
+            max_tok, grade_cells = cells[1], cells[2:]
 
-            n_grades = len(nums) - 1
-            floor = len(GRADES_NO_STAR) - _MAX_MISSING_TRAILING_GRADES
-            if not floor <= n_grades <= len(GRADES_NO_STAR):
+            # One column per grade in this qualification's scale. A row may
+            # stop short when a trailing boundary is unpublished, but never
+            # carry more grade columns than the scale has grades.
+            floor = len(grades) - _MAX_MISSING_TRAILING_GRADES
+            if not floor <= len(grade_cells) <= len(grades):
                 raise ParseError(
-                    f"{where}: expected max + {len(GRADES_NO_STAR)} grades "
-                    f"(or one fewer if a boundary is unpublished), got "
-                    f"{len(nums)} values {nums!r}"
+                    f"{where}: expected max + up to {len(grades)} grade "
+                    f"columns ({'/'.join(g.upper() for g in grades)}), got "
+                    f"{len(grade_cells)} grade cells in {cells[1:]!r}"
                 )
 
-            max_raw, marks = nums[0], nums[1:]
+            mx = _marks([max_tok], where)
+            if mx is None:
+                continue  # the maximum column is itself a gap marker
+            max_raw = mx[0]
+
+            pairs = _positional_marks(grade_cells, grades, where)
+            if pairs is None:
+                continue  # component offered, no boundary published — data
+
             lo, hi = _MAX_RAW_RANGE
             if not lo <= max_raw <= hi:
                 raise ParseError(
                     f"{where}: implausible maximum raw mark {max_raw} — "
                     f"first column is probably not the maximum"
                 )
-            _check_monotonic(marks, max_raw, where)
+            _check_monotonic([mark for _, mark in pairs], max_raw, where)
 
-            for grade, mark in zip(GRADES_NO_STAR, marks):
+            for grade, mark in pairs:
                 key = (code, grade)
                 if key in seen:
                     if seen[key] != mark:
@@ -256,6 +363,174 @@ def parse_components(doc) -> list[ComponentThreshold]:
 # Syllabus
 # ---------------------------------------------------------------------
 
+def _syllabus_row_by_length(
+    rest: list[str], where: str
+) -> tuple[str, int, list[tuple[str, int]]] | None:
+    """A Level / AS row: the level is read off the row length.
+
+    Returns (level, max_weighted, [(grade, mark), ...]) or None for a
+    published gap. Unchanged from the original single-scale parser.
+    """
+    nums = _marks(rest, where)
+    if nums is None:
+        return None
+
+    if len(nums) == 1 + len(GRADES_WITH_STAR):
+        level, grades = "A", GRADES_WITH_STAR
+    elif len(nums) == 1 + len(GRADES_NO_STAR):
+        level, grades = "AS", GRADES_NO_STAR
+    else:
+        raise ParseError(
+            f"{where}: expected max + 6 grades (A Level) or max + 5 "
+            f"(AS), got {len(nums)} values {nums!r}"
+        )
+
+    max_weighted, marks = nums[0], nums[1:]
+    if level == "AS" and max_weighted > AS_MAX_WEIGHTED_CEILING:
+        raise ParseError(
+            f"{where}: row is one value short of A Level but its "
+            f"maximum is {max_weighted}, well above any AS total. "
+            f"A cell is missing — do not import this, the grades "
+            f"would all shift by one. Values: {nums!r}"
+        )
+    return level, max_weighted, list(zip(grades, marks))
+
+
+def _first_boundary(cells: list[str]) -> int | None:
+    """The first integer in `cells`, skipping leading gap markers. None if
+    the first non-gap cell is not an integer."""
+    for c in cells:
+        if c in _GAP:
+            continue
+        return int(c) if _INT.match(c) else None
+    return None
+
+
+def _syllabus_row_shape(
+    cells: list[str], allow_single: bool = False,
+) -> tuple[str | None, str, str | None, list[str]] | None:
+    """Locate (option, combination, maximum, grade cells) in one data row.
+
+    Shapes seen across A Level, O Level and IGCSE sessions:
+
+        combination, max, <grades>                 most A Level / O Level
+        option, max, combination, <grades>         A Level / O Level w/ option
+        max, combination, <grades>                 IGCSE 2022-H1 2023
+        option, combination, <grades>              IGCSE F/M 2022 (no max column)
+
+    The option cell may be a plain code ('AY', 'BN1') or the parenthetical
+    'AX (AX1)' form; `_option_code` normalises both.
+
+    `maximum` is None only for the option/combination form, whose weighted
+    maximum is stated in prose above the table rather than in a column.
+
+    `allow_single` additionally accepts a one-component 'combination'
+    (0580's '50', 9709's AS '50'/'58'/'59'). It is passed True only once
+    the same table has yielded a real >=2-component row, so a
+    label-stripped component row in a malformed table (9700 F/M 2024) is
+    not mistaken for a syllabus row. The bare and max-leading single forms
+    are further disambiguated from each other by requiring the maximum to
+    dominate the top boundary.
+
+    Returns None for a row that is not a syllabus data row.
+    """
+    if _COMBINATION.match(cells[0]):
+        return None, cells[0], cells[1], cells[2:]
+
+    opt = _option_code(cells[0])
+    if (opt is not None and len(cells) >= 4
+            and _COMBINATION.match(cells[2])):
+        return opt, cells[2], cells[1], cells[3:]
+    if (opt is not None and len(cells) >= 3
+            and _COMBINATION.match(cells[1])):
+        return opt, cells[1], None, cells[2:]
+    if (_INT.match(cells[0]) and len(cells) >= 3
+            and _COMBINATION.match(cells[1])):
+        return None, cells[1], cells[0], cells[2:]
+
+    if not allow_single or len(cells) < 5:
+        return None
+
+    if (opt is not None and _INT.match(cells[1])
+            and _SINGLE_COMPONENT.match(cells[2])):
+        return opt, cells[2], cells[1], cells[3:]
+
+    top = _first_boundary(cells[2:])
+    if (_SINGLE_COMPONENT.match(cells[0]) and _INT.match(cells[1])
+            and top is not None and int(cells[1]) >= top):
+        return None, cells[0], cells[1], cells[2:]
+    if (_INT.match(cells[0]) and _SINGLE_COMPONENT.match(cells[1])
+            and top is not None and int(cells[0]) >= top):
+        return None, cells[1], cells[0], cells[2:]
+    return None
+
+
+def _prose_weighted_maxima(doc) -> dict[str, int]:
+    """Core/Extended weighted maxima stated in prose.
+
+    IGCSE F/M 2022's syllabus table carries no maximum column; the text
+    above it reads '... is 200 for the Extended option and 160 for the
+    Core option.' Returns {'core': 160, 'extended': 200} when found.
+    """
+    corpus = doc.text + " " + " ".join(
+        c for t in doc.tables for r in t.rows for c in r
+    )
+    out: dict[str, int] = {}
+    for value, tier in re.findall(
+        r"(\d{2,3})\s+for the\s+(Extended|Core)", corpus, re.IGNORECASE
+    ):
+        out[tier.lower()] = int(value)
+    return out
+
+
+def _syllabus_row_positional(
+    max_tok: str | None,
+    grade_cells: list[str],
+    grades: tuple[str, ...],
+    where: str,
+    prose_maxima: dict[str, int] | None = None,
+) -> tuple[str, int, list[tuple[str, int]]] | None:
+    """IGCSE / O Level row: no AS, gap markers fill grades out of range.
+
+    Grades map by column position against the qualification's full scale.
+    When `max_tok` is None (IGCSE F/M 2022, no maximum column) the row is
+    classed Core or Extended by whether its a*/a/b cells are gap markers,
+    and the matching prose maximum is used; a wrong guess is then caught
+    by the caller's monotonic check against that maximum.
+
+    Returns ('A', max_weighted, [(grade, mark), ...]) or None for a gap.
+    """
+    floor = len(grades) - _MAX_MISSING_TRAILING_GRADES
+    if not floor <= len(grade_cells) <= len(grades):
+        raise ParseError(
+            f"{where}: expected max + up to {len(grades)} grade columns "
+            f"({'/'.join(g.upper() for g in grades)}), got "
+            f"{len(grade_cells)} grade cells in {grade_cells!r}"
+        )
+
+    pairs = _positional_marks(grade_cells, grades, where)
+    if pairs is None:
+        return None
+
+    if max_tok is not None:
+        mx = _marks([max_tok], where)
+        if mx is None:
+            return None
+        return "A", mx[0], pairs
+
+    if not prose_maxima:
+        raise ParseError(
+            f"{where}: syllabus row has no maximum column and no "
+            f"Core/Extended maximum was found in the surrounding text"
+        )
+    tier = "core" if all(c in _GAP for c in grade_cells[:3]) else "extended"
+    if tier not in prose_maxima:
+        raise ParseError(
+            f"{where}: row looks {tier} but prose gives only {prose_maxima!r}"
+        )
+    return "A", prose_maxima[tier], pairs
+
+
 def parse_syllabus(doc) -> list[SyllabusThreshold]:
     """One SyllabusThreshold per (combination, grade).
 
@@ -274,78 +549,117 @@ def parse_syllabus(doc) -> list[SyllabusThreshold]:
         ['11, 41', '125', '102', '84', '66', '48', '30']
           comb      max    a      b     c     d     e
 
-    Combinations are not always four components — '35, 55, 82' is three,
-    and AS Mathematics is two.
+        IGCSE / O Level — two grades wider (a*-g / a*-e), gap markers in
+        the columns outside range, no AS:
+        ['11, 31', '160', '-', '-', '-', '82', '68', '55', '42', '29']
+          comb      max    a*   a    b    c     d     e     f     g
+
+        IGCSE 2022-H1 2023 — maximum leads, no Option column:
+        ['160', '11, 31', '-', '-', '-', '91', '74', '57', '40', '23']
+          max    comb      a*   a    b    c     d     e     f     g
+
+        IGCSE F/M 2022 — option leads, NO maximum column (Core 160 /
+        Extended 200 stated in prose):
+        ['AY', '12, 32', '-', '-', '-', '84', '67', '51', '35', '19']
+          opt   comb      a*   a    b    c     d     e     f     g
+
+    `_syllabus_row_shape` picks the layout apart. Combinations are not
+    always four components — '35, 55, 82' is three, and AS Mathematics is
+    two. A one-component 'combination' (0580's '50', 9709's AS '50'/'58'/
+    '59', or an option row like 'P1 ... 50') is a single-paper entry
+    route; it is accepted only inside a table already shown to carry a
+    real multi-component row, and its weighted maximum floor drops to the
+    raw-mark floor because a one-paper weighted total legitimately equals
+    that paper's raw maximum.
     """
     out: list[SyllabusThreshold] = []
-    seen: dict[tuple[str, str], int] = {}
+    # (combination, grade) -> (mark, index into out, option came from a
+    # parenthetical sub-code). The de-dup key is the combination, not the
+    # option: one combination is listed under several option letters with
+    # the same boundary, and load.py keys on combination too.
+    seen: dict[tuple[str, str], tuple[int, int, bool]] = {}
     where_doc = f"{doc.syllabus_code} {doc.series} {doc.year}"
+    level_name = getattr(doc, "level", None) or "A Level"
+    positional = level_name in ("IGCSE", "O Level")
+    sgrades = _syllabus_grades(level_name)
+    prose_maxima = _prose_weighted_maxima(doc) if positional else None
 
     for table in doc.tables:
         if not table.rows or max(len(r) for r in table.rows) < 2:
             continue
+
+        # A table earns single-component trust once it carries one real
+        # (>=2 component) combination anywhere.
+        allow_single = any(
+            _COMBINATION.match(c) for r in table.rows for c in _cells(r)
+        )
 
         for row in table.rows:
             cells = _cells(row)
             if len(cells) < 3:
                 continue
 
-            option = None
-            if _COMBINATION.match(cells[0]):
-                combination, rest = cells[0], cells[1:]
-            elif (
-                _OPTION.match(cells[0])
-                and len(cells) >= 4
-                and _COMBINATION.match(cells[2])
-            ):
-                option, combination, rest = cells[0], cells[2], [cells[1]] + cells[3:]
-            else:
+            shape = _syllabus_row_shape(cells, allow_single)
+            if shape is None:
                 continue
+            option, combination, max_tok, grade_cells = shape
 
             combination = _normalise_combination(combination)
             where = f"{where_doc} p{table.page} [{combination}]"
+            single = "," not in combination
+            option_is_sub = option is not None and bool(_SUBOPTION.match(cells[0]))
 
-            nums = _marks(rest, where)
-            if nums is None:
-                continue
-
-            if len(nums) == 1 + len(GRADES_WITH_STAR):
-                level, grades = "A", GRADES_WITH_STAR
-            elif len(nums) == 1 + len(GRADES_NO_STAR):
-                level, grades = "AS", GRADES_NO_STAR
+            if positional:
+                parsed = _syllabus_row_positional(
+                    max_tok, grade_cells, sgrades, where, prose_maxima
+                )
+            elif single:
+                # A one-paper A Level route has no a* — a leading gap
+                # marker just means "no a* column"; drop it and let the
+                # length test read AS vs A off what remains.
+                clean = [c for c in grade_cells if c not in _GAP]
+                rest = ([max_tok] if max_tok is not None else []) + clean
+                parsed = _syllabus_row_by_length(rest, where)
             else:
-                raise ParseError(
-                    f"{where}: expected max + 6 grades (A Level) or max + 5 "
-                    f"(AS), got {len(nums)} values {nums!r}"
-                )
+                # A leading gap marker means the row has no a* column (an
+                # A2 / AS combination, e.g. 9701 O/N 2023 'AX (AX2)'); drop
+                # it so the length test classifies the row instead of
+                # _marks bailing on the dash. Existing rows carry a number
+                # here and are unaffected.
+                gc = (grade_cells[1:] if grade_cells and grade_cells[0] in _GAP
+                      else grade_cells)
+                rest = ([max_tok] if max_tok is not None else []) + gc
+                parsed = _syllabus_row_by_length(rest, where)
+            if parsed is None:
+                continue
+            level, max_weighted, pairs = parsed
 
-            max_weighted, marks = nums[0], nums[1:]
-
-            if level == "AS" and max_weighted > AS_MAX_WEIGHTED_CEILING:
-                raise ParseError(
-                    f"{where}: row is one value short of A Level but its "
-                    f"maximum is {max_weighted}, well above any AS total. "
-                    f"A cell is missing — do not import this, the grades "
-                    f"would all shift by one. Values: {nums!r}"
-                )
-            if max_weighted < _MAX_WEIGHTED_MIN:
+            floor = (_SINGLE_COMPONENT_WEIGHTED_MIN if single
+                     else _MAX_WEIGHTED_MIN)
+            if max_weighted < floor:
                 raise ParseError(
                     f"{where}: weighted maximum {max_weighted} is too small — "
                     f"this looks like a raw component mark, not a weighted "
                     f"total. Do not load it."
                 )
-            _check_monotonic(marks, max_weighted, where)
+            _check_monotonic([mark for _, mark in pairs], max_weighted, where)
 
-            for grade, mark in zip(grades, marks):
+            for grade, mark in pairs:
                 key = (combination, grade)
                 if key in seen:
-                    if seen[key] != mark:
+                    prev_mark, j, prev_sub = seen[key]
+                    if prev_mark != mark:
                         raise ParseError(
                             f"{where}: conflicting values for grade "
-                            f"{grade}: {seen[key]} then {mark}"
+                            f"{grade}: {prev_mark} then {mark}"
                         )
+                    # same boundary under another option label — keep a
+                    # plain option code in preference to a sub-code.
+                    if prev_sub and not option_is_sub and option is not None:
+                        out[j].option_code = option
+                        seen[key] = (mark, j, False)
                     continue
-                seen[key] = mark
+                seen[key] = (mark, len(out), option_is_sub)
                 out.append(SyllabusThreshold(
                     syllabus_code=doc.syllabus_code,
                     series=doc.series,

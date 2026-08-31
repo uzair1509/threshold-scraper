@@ -27,7 +27,7 @@ def cmd_inspect(syllabus_code: str, limit: int) -> None:
 
     for d in docs:
         path = fetch.download(d)
-        raw = extract.extract(path, d.syllabus_code, d.series, d.year)
+        raw = extract.extract(path, d.syllabus_code, d.series, d.year, d.level)
         extract.dump(raw)
 
 
@@ -44,7 +44,7 @@ def cmd_load(dry_run: bool, levels: list[str]) -> None:
         label = f"{d.syllabus_code} {d.series}{d.year}"
         try:
             path = fetch.download(d)
-            raw = extract.extract(path, d.syllabus_code, d.series, d.year)
+            raw = extract.extract(path, d.syllabus_code, d.series, d.year, d.level)
             c = parse.parse_components(raw)
             s = parse.parse_syllabus(raw)
             comp_rows.extend(c)

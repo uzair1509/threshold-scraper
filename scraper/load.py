@@ -220,14 +220,41 @@ def _assert_no_collisions(payload) -> None:
         seen[key] = row["weighted_mark"]
 
 
+def _fetch_all(table: str, columns: str, order_by: tuple[str, ...]) -> list[dict]:
+    """Every row from `table`, not just PostgREST's first page.
+
+    A bare .select() is capped server-side (1000 rows by default), so
+    anything counting rows off one has to page or it silently describes
+    only that first page. coverage_report did exactly that: it reported
+    9702 at 153 level-A rows when the table held 504, and dropped 9702's
+    40 AS rows entirely because they sat past the cap. Ordering by a
+    unique key keeps rows from shifting between page requests.
+    """
+    page = 1000
+    start = 0
+    rows: list[dict] = []
+    while True:
+        q = sb.table(table).select(columns, count="exact")
+        for col in order_by:
+            q = q.order(col)
+        chunk = q.range(start, start + page - 1).execute()
+        rows.extend(chunk.data)
+        total = chunk.count
+        if not chunk.data or (total is not None and len(rows) >= total):
+            return rows
+        start += page
+
+
 def coverage_report() -> None:
     """What you actually have. Run after every load."""
-    r = sb.table("component_thresholds").select(
-        "component_id, components(syllabus_code)"
-    ).execute()
+    rows = _fetch_all(
+        "component_thresholds",
+        "component_id, components(syllabus_code)",
+        ("component_id", "session_id", "grade"),
+    )
 
     by_syl = defaultdict(int)
-    for row in r.data:
+    for row in rows:
         c = row.get("components") or {}
         by_syl[c.get("syllabus_code", "?")] += 1
 
@@ -236,23 +263,36 @@ def coverage_report() -> None:
         print(f"  {syl}: {n}")
     print(f"  total: {sum(by_syl.values())}")
 
-    s = sb.table("syllabus_thresholds").select(
-        "syllabus_code, level, max_weighted_mark"
-    ).execute()
+    srows = _fetch_all(
+        "syllabus_thresholds",
+        "syllabus_code, level, components, max_weighted_mark",
+        ("syllabus_code", "session_id", "components", "grade"),
+    )
 
     print("\nSyllabus rows:")
     by_level = defaultdict(int)
-    for row in s.data:
+    for row in srows:
         by_level[(row.get("syllabus_code"), row.get("level"))] += 1
     for (syl, level), n in sorted(by_level.items(), key=lambda x: (x[0][0] or "", x[0][1] or "")):
         print(f"  {syl} {level}: {n}")
 
-    # Scale guard: raw component marks must never appear here.
-    maxima = sorted({row.get("max_weighted_mark") for row in s.data if row.get("max_weighted_mark")})
+    # Scale guard: raw component marks must never appear here. A
+    # single-component 'combination' (a one-paper entry route) is exempt —
+    # its weighted maximum legitimately equals that paper's raw maximum,
+    # which is below 90. Only a multi-component row under 90 is suspect.
+    maxima = sorted({row.get("max_weighted_mark") for row in srows if row.get("max_weighted_mark")})
     print(f"  distinct weighted maxima: {maxima}")
-    if any(m < 90 for m in maxima):
-        print("  ! a maximum below 90 means raw marks leaked into the "
-              "weighted table — investigate before trusting the predictor")
+    multi_low = {
+        row.get("max_weighted_mark")
+        for row in srows
+        if row.get("max_weighted_mark")
+        and row.get("max_weighted_mark") < 90
+        and "," in (row.get("components") or "")
+    }
+    if multi_low:
+        print(f"  ! multi-component weighted maxima below 90 {sorted(multi_low)} — "
+              f"raw marks leaked into the weighted table; investigate before "
+              f"trusting the predictor")
 
 
 def _chunks(seq, n):

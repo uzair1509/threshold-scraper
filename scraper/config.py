@@ -40,13 +40,27 @@ QUALIFICATIONS = {
     "O Level": O_LEVEL,
 }
 
-# Start narrow. Widen once the parser is proven.
-#   A Level: 9709 9702 9701 9700 9093 9708
+# Every Cambridge AS & A Level syllabus that publishes a grade-threshold
+# PDF (enumerated from the threshold index pages across all 14 sessions),
+# plus a narrow IGCSE / O Level set.
 #   IGCSE:   0580
 #   O Level: 4024 (Mathematics D) 5070 (Chemistry) 2210 (Computer Science)
 SYLLABUS_ALLOWLIST = {
+    # A Level -- sciences / maths / social sciences (proven first)
     "9709", "9702", "9701", "9700", "9093", "9708",
+    # A Level -- the rest of the AS & A Level directory
+    "8021", "8022", "8027", "8028", "8041", "8238", "8281", "8291",
+    "8386", "8665", "8673", "8675", "8680", "8681", "8682", "8683",
+    "8684", "8685", "8686", "8687", "8689", "8695",
+    "9084", "9231", "9239", "9274", "9395", "9396", "9479", "9481",
+    "9482", "9483", "9484", "9487", "9488", "9489", "9607", "9609",
+    "9618", "9626", "9631", "9676", "9680", "9686", "9687", "9689",
+    "9693", "9694", "9695", "9696", "9699", "9705", "9706", "9715",
+    "9716", "9717", "9718", "9719", "9844", "9868", "9897", "9898",
+    "9980", "9990",
+    # IGCSE
     "0580",
+    # O Level
     "4024", "5070", "2210",
 }
 

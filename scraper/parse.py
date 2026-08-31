@@ -46,9 +46,13 @@ syllabuses.
 So the level is read off the row length: seven values means an a* column
 exists, six means it does not. The danger with a pure length test is a
 dropped cell in an A Level row — that would read as AS and shift every
-grade by one. AS_MAX_WEIGHTED_CEILING guards it: an AS weighted total
-runs 100-130, never the A Level 250, so a short row with a large maximum
-is a damaged row and still raises.
+grade by one. The guard is structural, not a fixed weighted-mark ceiling
+(that only ever held for the five subjects it was tuned on): a genuine AS
+row either shows an explicit gap marker where a* would be, or — when the
+same document also publishes full A Level rows — carries a weighted
+maximum below the largest A Level total there. A short row that is
+neither is a damaged A Level row and still raises. A document with no
+A Level rows at all is an AS-only syllabus, and every short row is AS.
 """
 from __future__ import annotations
 
@@ -175,10 +179,6 @@ _MAX_WEIGHTED_MIN = 90
 # maximum is just that paper's raw maximum, legitimately far below the 90
 # a multi-component weighted total never drops beneath.
 _SINGLE_COMPONENT_WEIGHTED_MIN = _MAX_RAW_RANGE[0]
-
-# Observed AS weighted maxima: 100 (9093), 125 (9709), 130 (9700/9701/9702).
-# Anything materially above this in a six-value row is not an AS row.
-AS_MAX_WEIGHTED_CEILING = 140
 
 # A component row missing its grade-e value is normal — the boundary was
 # not published. Missing more than one trailing grade is not; that is a
@@ -364,36 +364,75 @@ def parse_components(doc) -> list[ComponentThreshold]:
 # ---------------------------------------------------------------------
 
 def _syllabus_row_by_length(
-    rest: list[str], where: str
+    rest: list[str], where: str, *,
+    astar_dashed: bool = False, alevel_max: int | None = None,
 ) -> tuple[str, int, list[tuple[str, int]]] | None:
     """A Level / AS row: the level is read off the row length.
 
-    Returns (level, max_weighted, [(grade, mark), ...]) or None for a
-    published gap. Unchanged from the original single-scale parser.
+    Six boundaries after the maximum is A Level (a*-e); five is AS (a-e).
+    A dropped cell in an A Level row also leaves five, so a five-boundary
+    row is only accepted as AS when the a* column is structurally absent:
+
+      - `astar_dashed`  -- the row showed an explicit gap where a* would
+        be (Cambridge writes '-' there for AS combinations in a mixed
+        table); definitively AS.
+      - `alevel_max` is None -- the document publishes no A Level rows at
+        all, so it is an AS-only syllabus and every short row is AS.
+      - otherwise the AS maximum must sit below the largest A Level total
+        in the same document; a short row at or above it has lost a cell.
+
+    Returns (level, max_weighted, [(grade, mark), ...]) or None for a gap.
     """
     nums = _marks(rest, where)
     if nums is None:
         return None
 
     if len(nums) == 1 + len(GRADES_WITH_STAR):
-        level, grades = "A", GRADES_WITH_STAR
-    elif len(nums) == 1 + len(GRADES_NO_STAR):
-        level, grades = "AS", GRADES_NO_STAR
-    else:
+        return "A", nums[0], list(zip(GRADES_WITH_STAR, nums[1:]))
+    if len(nums) != 1 + len(GRADES_NO_STAR):
         raise ParseError(
             f"{where}: expected max + 6 grades (A Level) or max + 5 "
             f"(AS), got {len(nums)} values {nums!r}"
         )
 
     max_weighted, marks = nums[0], nums[1:]
-    if level == "AS" and max_weighted > AS_MAX_WEIGHTED_CEILING:
+    if (not astar_dashed and alevel_max is not None
+            and max_weighted >= alevel_max):
         raise ParseError(
-            f"{where}: row is one value short of A Level but its "
-            f"maximum is {max_weighted}, well above any AS total. "
-            f"A cell is missing — do not import this, the grades "
-            f"would all shift by one. Values: {nums!r}"
+            f"{where}: five grade boundaries but a weighted maximum "
+            f"({max_weighted}) at or above this syllabus's A Level total "
+            f"({alevel_max}) — a cell is missing, the grades would all "
+            f"shift by one. Values: {nums!r}"
         )
-    return level, max_weighted, list(zip(grades, marks))
+    return "AS", max_weighted, list(zip(GRADES_NO_STAR, marks))
+
+
+def _doc_alevel_max(doc) -> int | None:
+    """Largest weighted maximum among unambiguous full A Level (a*-e,
+    six-boundary) syllabus rows in the document. None when the document
+    publishes none — an AS-only syllabus. Feeds the structural AS test in
+    `_syllabus_row_by_length`; rows with a truncated combination or a
+    dropped cell do not match the shape and so never pollute the value.
+    """
+    best: int | None = None
+    for table in doc.tables:
+        if not table.rows or max(len(r) for r in table.rows) < 2:
+            continue
+        for row in table.rows:
+            cells = _cells(row)
+            if len(cells) < 3:
+                continue
+            shape = _syllabus_row_shape(cells, allow_single=False)
+            if shape is None:
+                continue
+            _opt, _combo, max_tok, grade_cells = shape
+            if max_tok is None or not _INT.match(max_tok):
+                continue
+            vals = [c for c in grade_cells if c not in _GAP]
+            if len(vals) == len(GRADES_WITH_STAR) and all(_INT.match(c) for c in vals):
+                m = int(max_tok)
+                best = m if best is None else max(best, m)
+    return best
 
 
 def _first_boundary(cells: list[str]) -> int | None:
@@ -583,15 +622,24 @@ def parse_syllabus(doc) -> list[SyllabusThreshold]:
     positional = level_name in ("IGCSE", "O Level")
     sgrades = _syllabus_grades(level_name)
     prose_maxima = _prose_weighted_maxima(doc) if positional else None
+    alevel_max = None if positional else _doc_alevel_max(doc)
 
     for table in doc.tables:
         if not table.rows or max(len(r) for r in table.rows) < 2:
             continue
 
-        # A table earns single-component trust once it carries one real
-        # (>=2 component) combination anywhere.
-        allow_single = any(
-            _COMBINATION.match(c) for r in table.rows for c in _cells(r)
+        # A table earns single-component trust once it is recognisably a
+        # syllabus table -- it carries a real (>=2 component) combination,
+        # or its header names the combination column. The header test lets
+        # a genuinely single-component syllabus (9980 Project, 8041
+        # Divinity) through while still rejecting a label-stripped
+        # component table (9700 F/M 2024), whose header says 'maximum raw'.
+        # 'Combination of components' is often split across wrapped header
+        # cells, so the two words are matched separately.
+        table_text = " ".join(c for r in table.rows for c in _cells(r)).lower()
+        allow_single = (
+            ("combination of" in table_text and "component" in table_text)
+            or any(_COMBINATION.match(c) for r in table.rows for c in _cells(r))
         )
 
         for row in table.rows:
@@ -617,19 +665,24 @@ def parse_syllabus(doc) -> list[SyllabusThreshold]:
                 # A one-paper A Level route has no a* — a leading gap
                 # marker just means "no a* column"; drop it and let the
                 # length test read AS vs A off what remains.
+                astar_dashed = bool(grade_cells and grade_cells[0] in _GAP)
                 clean = [c for c in grade_cells if c not in _GAP]
                 rest = ([max_tok] if max_tok is not None else []) + clean
-                parsed = _syllabus_row_by_length(rest, where)
+                parsed = _syllabus_row_by_length(
+                    rest, where, astar_dashed=astar_dashed, alevel_max=alevel_max
+                )
             else:
                 # A leading gap marker means the row has no a* column (an
                 # A2 / AS combination, e.g. 9701 O/N 2023 'AX (AX2)'); drop
                 # it so the length test classifies the row instead of
                 # _marks bailing on the dash. Existing rows carry a number
                 # here and are unaffected.
-                gc = (grade_cells[1:] if grade_cells and grade_cells[0] in _GAP
-                      else grade_cells)
+                astar_dashed = bool(grade_cells and grade_cells[0] in _GAP)
+                gc = grade_cells[1:] if astar_dashed else grade_cells
                 rest = ([max_tok] if max_tok is not None else []) + gc
-                parsed = _syllabus_row_by_length(rest, where)
+                parsed = _syllabus_row_by_length(
+                    rest, where, astar_dashed=astar_dashed, alevel_max=alevel_max
+                )
             if parsed is None:
                 continue
             level, max_weighted, pairs = parsed

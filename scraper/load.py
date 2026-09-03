@@ -19,6 +19,7 @@ includes `components`, and the matching database constraint must too.
 """
 
 import os
+import re
 from collections import defaultdict
 
 from supabase import create_client
@@ -64,12 +65,99 @@ def component_id(syllabus_code: str, component_code: str) -> int | None:
 
 # --- writes ------------------------------------------------------------
 
+# Component-code shape. The SEQUENTIAL vs PAPER+VARIANT decision is the
+# regex from src/lib/combinations.js in the client (isSequentialComponent),
+# ported not reinvented — a 0X code is a standalone component, never
+# "<paper><variant>". That distinction is the whole fix: the old code did
+# int(code[0]) / int(code[1]) unconditionally and wrote name
+# "Paper 0 variant N" for every 01-09 component in the A-Level load. 0X
+# codes are pervasive in O Level / IGCSE (speaking tests, coursework,
+# portfolios, orals), so it had to be fixed before this load.
+_SEQUENTIAL_CODE = re.compile(r"^0[0-9]$")          # 01-09: a standalone component
+_PAPER_VARIANT_CODE = re.compile(r"^[1-9][0-9]$")   # NM: paper N, zonal variant M
+
+
+def _component_fields(code: str) -> dict:
+    """paper_number / variant / name for a Cambridge component code.
+
+      01-09  standalone component (speaking test, coursework, portfolio,
+             oral). There is no "Paper 0" and 02/03/04 within one syllabus
+             are different components, not variants of one paper — so
+             name is BLANK; the client builds the label from the code
+             itself via paperLabel(). paper_number / variant keep the
+             positional digits only to stay byte-identical to the rows the
+             2026-09-02 cleanup left in place (name='', paper_number 0,
+             variant = 2nd digit) — nothing reads them for a 0X code.
+      N0     paper N with no zonal variant (50, 60)  -> "Paper N"
+      NM     paper N, zonal variant M                -> "Paper N variant M"
+
+    `name` is never NULL (the column is NOT NULL); an unrecognised shape
+    — letter suffix, single digit, 3+ digits, none of which occur in
+    Cambridge's data per the harvest — degrades to "Paper <code>" rather
+    than crashing the load on int('A').
+    """
+    s = str(code)
+    paper = int(s[0]) if s[:1].isdigit() else None
+    variant = int(s[1]) if len(s) > 1 and s[1].isdigit() else None
+
+    if _SEQUENTIAL_CODE.match(s):
+        return {"paper_number": paper, "variant": variant, "name": ""}
+    if variant:  # NM — a real zonal variant (variant 0 falls through)
+        return {"paper_number": paper, "variant": variant,
+                "name": f"Paper {paper} variant {variant}"}
+    # N0, single digit, or unrecognised: a paper with no zonal variant
+    return {"paper_number": paper, "variant": variant,
+            "name": f"Paper {paper}" if paper is not None else f"Paper {s}"}
+
+
+_KNOWN_LEVELS = {"A Level", "AS Level", "O Level", "IGCSE"}
+_TITLE_PREFIX = re.compile(r"^Cambridge (International )?(IGCSE|O Level|AS & A Level|A Level)\s+", re.I)
+
+
+def ensure_syllabuses(entries) -> int:
+    """Create any syllabus the index links but the DB lacks.
+
+    `components.syllabus_code` and `syllabus_thresholds.syllabus_code` are
+    foreign keys onto `syllabuses.code`, so the parent row has to exist
+    first. The A-Level load never needed this — all 71 A-Level syllabuses
+    were in the schema seed — but O Level / IGCSE are not, so the code
+    that assumed a pre-seeded table is the reason this step exists.
+
+    `entries` is an iterable of (code, title, level). Existing rows are
+    left untouched; only genuinely-missing codes are inserted. Titles are
+    stripped of the "Cambridge IGCSE / O Level" prefix some index pages
+    carry so they read like the seeded ones ("Biology", not "Cambridge
+    IGCSE Biology").
+    """
+    want = {}
+    for code, title, level in entries:
+        code = str(code)
+        if level not in _KNOWN_LEVELS:
+            raise ValueError(f"{code}: unexpected level {level!r}")
+        clean = _TITLE_PREFIX.sub("", (title or "").strip()).strip() or code
+        want.setdefault(code, (clean, level))
+
+    existing = {r["code"] for r in
+                sb.table("syllabuses").select("code")
+                  .in_("code", list(want)).execute().data}
+
+    payload = [{"code": c, "title": t, "level": lv}
+               for c, (t, lv) in want.items() if c not in existing]
+
+    if payload:
+        sb.table("syllabuses").insert(payload).execute()
+    return len(payload)
+
+
 def ensure_components(rows) -> int:
     """Create any component the PDFs mention but the DB lacks.
 
     The PDFs are authoritative for max_raw_mark — that's why components
     sourced this way land with verified = true, while the seeded guesses
     stay false until checked.
+
+    Existing components are left untouched (the guard below), so this
+    never rewrites a name the client-side cleanup already fixed.
 
     max_weighted_mark is deliberately NOT set here. A component's raw
     maximum is not its contribution to the weighted syllabus total: a
@@ -85,14 +173,10 @@ def ensure_components(rows) -> int:
     for (syl, comp), max_mark in wanted.items():
         if component_id(syl, comp) is not None:
             continue
-        paper = int(comp[0])
-        variant = int(comp[1]) if len(comp) > 1 else None
         payload.append({
             "syllabus_code": syl,
             "component_code": comp,
-            "paper_number": paper,
-            "variant": variant,
-            "name": f"Paper {paper}" + (f" variant {variant}" if variant else ""),
+            **_component_fields(comp),
             "max_raw_mark": max_mark,
             "verified": True,
         })

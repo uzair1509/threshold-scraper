@@ -76,6 +76,11 @@ def cmd_load(dry_run: bool, levels: list[str]) -> None:
         return
 
     from . import load
+    new_syllabuses = load.ensure_syllabuses(
+        (d.syllabus_code, d.title, d.level) for d in docs
+    )
+    if new_syllabuses:
+        print(f"Created {new_syllabuses} syllabuses from the index")
     created = load.ensure_components(comp_rows)
     if created:
         print(f"Created {created} components from PDF data")

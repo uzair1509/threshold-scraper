@@ -16,23 +16,48 @@ AS_A_LEVEL = f"{BASE}/programmes-and-qualifications/cambridge-advanced/cambridge
 IGCSE = f"{BASE}/programmes-and-qualifications/cambridge-upper-secondary/cambridge-igcse/grade-threshold-tables"
 O_LEVEL = f"{BASE}/programmes-and-qualifications/cambridge-upper-secondary/cambridge-o-level/grade-threshold-tables"
 
-# (url_slug, series, year) — series matches the schema's check constraint
+# (series, year) — series matches the schema's check constraint. The URL
+# slug is derived per qualification by session_slug() below: Cambridge's
+# three threshold directories don't always agree on how a given session is
+# spelled, so the slug can't be computed once and shared across levels.
 SESSIONS = [
-    ("june-2026",     "M/J", 2026),
-    ("march-2026",    "F/M", 2026),
-    ("november-2025", "O/N", 2025),
-    ("june-2025",     "M/J", 2025),
-    ("march-2025",    "F/M", 2025),
-    ("november-2024", "O/N", 2024),
-    ("june-2024",     "M/J", 2024),
-    ("march-2024",    "F/M", 2024),
-    ("november-2023", "O/N", 2023),
-    ("june-2023",     "M/J", 2023),
-    ("march-2023",    "F/M", 2023),
-    ("november-2022", "O/N", 2022),
-    ("june2022",      "M/J", 2022),   # note: no hyphen, Cambridge's typo not ours
-    ("march-2022",    "F/M", 2022),
+    ("M/J", 2026),
+    ("F/M", 2026),
+    ("O/N", 2025),
+    ("M/J", 2025),
+    ("F/M", 2025),
+    ("O/N", 2024),
+    ("M/J", 2024),
+    ("F/M", 2024),
+    ("O/N", 2023),
+    ("M/J", 2023),
+    ("F/M", 2023),
+    ("O/N", 2022),
+    ("M/J", 2022),
+    ("F/M", 2022),
 ]
+
+_MONTH = {"M/J": "june", "F/M": "march", "O/N": "november"}
+
+# Sessions where a qualification's own directory doesn't follow the
+# "{month}-{year}" default below. Both are Cambridge's own inconsistency,
+# not derivable from a rule:
+#   - M/J 2022: A Level and O Level publish it as "june2022" (no hyphen);
+#     IGCSE publishes the same session at the hyphenated default instead.
+#   - O/N 2024: O Level alone shortens November to "nov-2024"; A Level and
+#     IGCSE use the "november-2024" default for that same session.
+_SLUG_OVERRIDES = {
+    ("A Level", "M/J", 2022): "june2022",
+    ("O Level", "M/J", 2022): "june2022",
+    ("O Level", "O/N", 2024): "nov-2024",
+}
+
+
+def session_slug(level: str, series: str, year: int) -> str:
+    override = _SLUG_OVERRIDES.get((level, series, year))
+    if override:
+        return override
+    return f"{_MONTH[series]}-{year}"
 
 QUALIFICATIONS = {
     "A Level": AS_A_LEVEL,
@@ -40,11 +65,9 @@ QUALIFICATIONS = {
     "O Level": O_LEVEL,
 }
 
-# Every Cambridge AS & A Level syllabus that publishes a grade-threshold
-# PDF (enumerated from the threshold index pages across all 14 sessions),
-# plus a narrow IGCSE / O Level set.
-#   IGCSE:   0580
-#   O Level: 4024 (Mathematics D) 5070 (Chemistry) 2210 (Computer Science)
+# Every Cambridge AS & A Level, IGCSE and O Level syllabus that publishes
+# a grade-threshold PDF, enumerated from the threshold index pages across
+# all 14 sessions (each level's full directory, not a hand-picked subset).
 SYLLABUS_ALLOWLIST = {
     # A Level -- sciences / maths / social sciences (proven first)
     "9709", "9702", "9701", "9700", "9093", "9708",
@@ -58,10 +81,28 @@ SYLLABUS_ALLOWLIST = {
     "9693", "9694", "9695", "9696", "9699", "9705", "9706", "9715",
     "9716", "9717", "9718", "9719", "9844", "9868", "9897", "9898",
     "9980", "9990",
-    # IGCSE
-    "0580",
-    # O Level
-    "4024", "5070", "2210",
+    # IGCSE -- full directory, including the 9-1-graded syllabuses
+    # (0970-0995, 71xx) that parse.py previously could not read
+    "0262", "0400", "0408", "0409", "0410", "0411", "0413", "0417",
+    "0427", "0444", "0445", "0448", "0450", "0452", "0454", "0455",
+    "0457", "0460", "0470", "0471", "0472", "0474", "0475", "0478",
+    "0480", "0488", "0490", "0493", "0495", "0499", "0500", "0501",
+    "0502", "0504", "0505", "0508", "0509", "0510", "0511", "0513",
+    "0518", "0520", "0523", "0524", "0525", "0530", "0531", "0535",
+    "0538", "0539", "0544", "0546", "0547", "0548", "0549", "0580",
+    "0600", "0606", "0607", "0610", "0620", "0625", "0648", "0652",
+    "0653", "0654", "0680", "0695", "0696", "0697", "0698", "0772",
+    "0970", "0971", "0972", "0973", "0976", "0977", "0978", "0979",
+    "0980", "0983", "0984", "0985", "0986", "0987", "0989", "0990",
+    "0991", "0992", "0993", "0994", "0995",
+    "7156", "7159", "7160", "7164", "7180", "7184",
+    # O Level -- full directory
+    "1120", "1123", "2010", "2035", "2047", "2048", "2055", "2058",
+    "2059", "2068", "2069", "2147", "2210", "2217", "2251", "2281",
+    "3015", "3158", "3180", "3204", "3205", "3226", "3247", "3248",
+    "4024", "4037", "4040", "5014", "5038", "5054", "5070", "5090",
+    "5129", "5180", "6043", "6065", "6090", "6130", "7094", "7096",
+    "7100", "7115", "7707",
 }
 
 CACHE_DIR = "cache"

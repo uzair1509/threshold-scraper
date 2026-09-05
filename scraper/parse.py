@@ -116,6 +116,59 @@ GRADES_WITH_STAR = ("a*", "a", "b", "c", "d", "e")
 _IGCSE_COMPONENT_GRADES = ("a", "b", "c", "d", "e", "f", "g")
 _IGCSE_SYLLABUS_GRADES = ("a*", "a", "b", "c", "d", "e", "f", "g")
 
+# A minority of IGCSE syllabuses (Mathematics 0980, Biology 0970, French
+# 7156, ...) are the "(9-1)" re-graded variant: grades 9 down to 1, no
+# star at either level (there is no '9*', same as there is no component
+# a*). Same qualification code range otherwise, same table layout — only
+# the grade scale differs, and it differs per SYLLABUS, not per session:
+# 0580 (the non-reformed IGCSE Mathematics) sits right next to 0980 (the
+# 9-1 one) in the same directory. So this can't be selected from
+# doc.level; it has to be read off the document itself. Cambridge marks
+# it plainly in the title line: 'Cambridge IGCSE (9-1) Mathematics
+# (0980)' vs plain 'Cambridge IGCSE Mathematics ... (0580)' for the
+# unreformed syllabus — that string is the only reliable signal, since
+# the header row itself is unparseable (see the module docstring).
+GRADES_NUMERIC = ("9", "8", "7", "6", "5", "4", "3", "2", "1")
+_NUMERIC_SCALE_MARKER = re.compile(r"\(9[–\-]1\)")
+
+
+def _uses_numeric_grading(doc) -> bool:
+    return bool(_NUMERIC_SCALE_MARKER.search(doc.text))
+
+
+# A handful of components in 0990 (First Language English) and 0993
+# (English as a Second Language, Speaking Endorsement) — both (9-1)
+# syllabuses — are speaking/oral components reported on Cambridge's own
+# three-point Distinction/Merit/Pass scale instead of the syllabus's 9-1
+# scale. The component code carrying it moves between sessions (0990:
+# '04' and '60' from 2022 on; 0993: '31'/'32'/'60' in recent sessions,
+# '51' in 2022-2023), so it cannot be pinned to a fixed code — it has to
+# be read off the table.
+#
+# Unlike the mangled A-E header the module docstring warns about (where
+# wrapping puts 'A' at two column positions and any position-based read
+# is wrong), this header survives intact as three lone cells - 'D', 'M',
+# 'P' - split across two physical rows but never colliding with each
+# other or with anything else a table emits (a-g headers contain 'D' but
+# never 'M' or 'P'; option codes and gap markers are never bare single
+# letters from this set). Their combined presence in a table is therefore
+# a safe structural signal, not a guess.
+#
+# There is no established D/M/P grade domain in this project's schema,
+# and Cambridge does not document how this scale folds into the overall
+# syllabus grade the way it documents standard component weighting. Doing
+# either would be guessing, not reading — so these rows are recognised
+# and skipped rather than either crashing the whole document (the
+# pre-fix behaviour: floor <= 3 failed for every scale in use here) or
+# silently importing a 'D'/'M'/'P' string that could collide with the
+# real grade 'd' from the a-g scale if anything downstream lowercases it.
+_DMP_TOKENS = frozenset({"D", "M", "P"})
+
+
+def _is_dmp_component_table(table) -> bool:
+    tokens = {c.strip() for r in table.rows for c in _cells(r)}
+    return _DMP_TOKENS <= tokens
+
 # No qualification awards a* on an individual component (see the note in
 # every threshold PDF); a* exists only on the syllabus row.
 _COMPONENT_GRADES = {
@@ -181,9 +234,21 @@ _MAX_WEIGHTED_MIN = 90
 _SINGLE_COMPONENT_WEIGHTED_MIN = _MAX_RAW_RANGE[0]
 
 # A component row missing its grade-e value is normal — the boundary was
-# not published. Missing more than one trailing grade is not; that is a
-# damaged row and should raise.
-_MAX_MISSING_TRAILING_GRADES = 1
+# not published. A Level / O Level miss at most one trailing grade. IGCSE
+# (a-g, or the 9-1 scale) occasionally misses two — e.g. 0539 M/J 2025
+# Component 05 (an oral/coursework component) publishes only five of its
+# seven a-g boundaries, and 0444 M/J 2024's syllabus row for '21, 41'
+# publishes only six of its eight a*-g boundaries. Missing more than this
+# is a damaged row and should raise.
+_MAX_MISSING_TRAILING_GRADES = {
+    "A Level": 1,
+    "O Level": 1,
+    "IGCSE": 2,
+}
+
+
+def _max_missing_trailing(level: str | None) -> int:
+    return _MAX_MISSING_TRAILING_GRADES.get(level or "A Level", 1)
 
 
 def _cells(row: list[str]) -> list[str]:
@@ -278,6 +343,10 @@ def parse_components(doc) -> list[ComponentThreshold]:
     a gap marker in the columns outside a paper's range. `grades` and
     `_positional_marks` handle both: the column count comes from
     `doc.level`, and a dashed column drops that one grade, not the row.
+    A 9-1-graded IGCSE syllabus (0980, ...) swaps in GRADES_NUMERIC
+    instead — see `_uses_numeric_grading`. A Distinction/Merit/Pass
+    speaking component (0990, 0993) is a different scale again and is
+    skipped, not reinterpreted — see `_is_dmp_component_table`.
 
     Multiple component tables per document is normal — 9709 M/J 2026
     splits components 11-25 onto page 1 and 62-69 onto page 2. We
@@ -286,11 +355,16 @@ def parse_components(doc) -> list[ComponentThreshold]:
     out: list[ComponentThreshold] = []
     seen: dict[tuple[str, str], int] = {}
     where_doc = f"{doc.syllabus_code} {doc.series} {doc.year}"
-    grades = _component_grades(getattr(doc, "level", None))
+    level = getattr(doc, "level", None)
+    grades = GRADES_NUMERIC if _uses_numeric_grading(doc) else _component_grades(level)
+    floor = len(grades) - _max_missing_trailing(level)
 
     for table in doc.tables:
         if not table.rows or max(len(r) for r in table.rows) < 2:
             continue  # the 'Grade A* does not exist...' note parses as a table
+
+        if _is_dmp_component_table(table):
+            continue  # Distinction/Merit/Pass component — see the module-level note
 
         for row in table.rows:
             cells = _cells(row)
@@ -309,7 +383,6 @@ def parse_components(doc) -> list[ComponentThreshold]:
             # One column per grade in this qualification's scale. A row may
             # stop short when a trailing boundary is unpublished, but never
             # carry more grade columns than the scale has grades.
-            floor = len(grades) - _MAX_MISSING_TRAILING_GRADES
             if not floor <= len(grade_cells) <= len(grades):
                 raise ParseError(
                     f"{where}: expected max + up to {len(grades)} grade "
@@ -456,6 +529,14 @@ def _syllabus_row_shape(
         option, max, combination, <grades>         A Level / O Level w/ option
         max, combination, <grades>                 IGCSE 2022-H1 2023
         option, combination, <grades>              IGCSE F/M 2022 (no max column)
+        '-', max, combination, <grades>             O Level single-route
+                                                     syllabuses with no
+                                                     lettered option (2055,
+                                                     3158) — same shape as
+                                                     option/max/combination
+                                                     but the option column
+                                                     holds a gap marker
+                                                     instead of a real code
 
     The option cell may be a plain code ('AY', 'BN1') or the parenthetical
     'AX (AX1)' form; `_option_code` normalises both.
@@ -487,6 +568,14 @@ def _syllabus_row_shape(
             and _COMBINATION.match(cells[1])):
         return None, cells[1], cells[0], cells[2:]
 
+    # A single-route syllabus still prints the Option column, but with a
+    # gap marker instead of a letter — there is no second option to
+    # distinguish it from (2055, 3158). Same layout as the option/max/
+    # combination shape above, just with no real option code.
+    if (cells[0] in _GAP and len(cells) >= 4
+            and _COMBINATION.match(cells[2])):
+        return None, cells[2], cells[1], cells[3:]
+
     if not allow_single or len(cells) < 5:
         return None
 
@@ -504,21 +593,38 @@ def _syllabus_row_shape(
     return None
 
 
+_PROSE_TIERED = re.compile(r"(\d{2,3})\s+for the\s+(Extended|Core)", re.IGNORECASE)
+# The single-route form of the same F/M 2022 layout: no Core/Extended
+# split, just one overall maximum stated in prose — 'The maximum total
+# mark for this syllabus, after weighting has been applied, is 200.'
+# (0400, 0625, ... every F/M 2022 IGCSE syllabus but 0580 uses this form.)
+_PROSE_FLAT = re.compile(
+    r"maximum total mark for this syllabus,?\s*"
+    r"(?:after weighting has been applied,?\s*)?is\s+(\d{2,3})",
+    re.IGNORECASE,
+)
+
+
 def _prose_weighted_maxima(doc) -> dict[str, int]:
-    """Core/Extended weighted maxima stated in prose.
+    """Weighted maxima stated in prose, keyed 'core'/'extended', or under
+    'flat' when the syllabus has only one route and thus one maximum.
 
     IGCSE F/M 2022's syllabus table carries no maximum column; the text
-    above it reads '... is 200 for the Extended option and 160 for the
-    Core option.' Returns {'core': 160, 'extended': 200} when found.
+    above it states the maximum instead — either tiered ('... is 200 for
+    the Extended option and 160 for the Core option') or, for a syllabus
+    with no Core/Extended split, flat ('The maximum total mark for this
+    syllabus ... is 200.').
     """
     corpus = doc.text + " " + " ".join(
         c for t in doc.tables for r in t.rows for c in r
     )
     out: dict[str, int] = {}
-    for value, tier in re.findall(
-        r"(\d{2,3})\s+for the\s+(Extended|Core)", corpus, re.IGNORECASE
-    ):
+    for value, tier in _PROSE_TIERED.findall(corpus):
         out[tier.lower()] = int(value)
+    if not out:
+        m = _PROSE_FLAT.search(corpus)
+        if m:
+            out["flat"] = int(m.group(1))
     return out
 
 
@@ -528,18 +634,22 @@ def _syllabus_row_positional(
     grades: tuple[str, ...],
     where: str,
     prose_maxima: dict[str, int] | None = None,
+    max_missing: int = 1,
 ) -> tuple[str, int, list[tuple[str, int]]] | None:
     """IGCSE / O Level row: no AS, gap markers fill grades out of range.
 
     Grades map by column position against the qualification's full scale.
-    When `max_tok` is None (IGCSE F/M 2022, no maximum column) the row is
-    classed Core or Extended by whether its a*/a/b cells are gap markers,
-    and the matching prose maximum is used; a wrong guess is then caught
-    by the caller's monotonic check against that maximum.
+    When `max_tok` is None (IGCSE F/M 2022, no maximum column) the maximum
+    comes from prose instead: a syllabus with a single entry route states
+    one flat maximum ('flat' in `prose_maxima`) and that is used directly;
+    otherwise the row is classed Core or Extended by whether its a*/a/b
+    cells are gap markers, and the matching tiered maximum is used — a
+    wrong tier guess is then caught by the caller's monotonic check
+    against that maximum.
 
     Returns ('A', max_weighted, [(grade, mark), ...]) or None for a gap.
     """
-    floor = len(grades) - _MAX_MISSING_TRAILING_GRADES
+    floor = len(grades) - max_missing
     if not floor <= len(grade_cells) <= len(grades):
         raise ParseError(
             f"{where}: expected max + up to {len(grades)} grade columns "
@@ -560,8 +670,10 @@ def _syllabus_row_positional(
     if not prose_maxima:
         raise ParseError(
             f"{where}: syllabus row has no maximum column and no "
-            f"Core/Extended maximum was found in the surrounding text"
+            f"weighted maximum was found in the surrounding text"
         )
+    if "flat" in prose_maxima:
+        return "A", prose_maxima["flat"], pairs
     tier = "core" if all(c in _GAP for c in grade_cells[:3]) else "extended"
     if tier not in prose_maxima:
         raise ParseError(
@@ -598,9 +710,17 @@ def parse_syllabus(doc) -> list[SyllabusThreshold]:
           max    comb      a*   a    b    c     d     e     f     g
 
         IGCSE F/M 2022 — option leads, NO maximum column (Core 160 /
-        Extended 200 stated in prose):
+        Extended 200 stated in prose, or a single flat maximum for a
+        syllabus with only one route):
         ['AY', '12, 32', '-', '-', '-', '84', '67', '51', '35', '19']
           opt   comb      a*   a    b    c     d     e     f     g
+
+        IGCSE (9-1) — same layouts as above, but the scale is 9 down to 1
+        with no star grade (see GRADES_NUMERIC); which scale applies is
+        read off the document text, not doc.level (see
+        _uses_numeric_grading):
+        ['AX', '160', '11, 31', '-', '-', '-', '-', '108', '92', '70', '49', '28']
+          opt   max    comb        9    8    7    6     5     4     3    2    1
 
     `_syllabus_row_shape` picks the layout apart. Combinations are not
     always four components — '35, 55, 82' is three, and AS Mathematics is
@@ -620,7 +740,9 @@ def parse_syllabus(doc) -> list[SyllabusThreshold]:
     where_doc = f"{doc.syllabus_code} {doc.series} {doc.year}"
     level_name = getattr(doc, "level", None) or "A Level"
     positional = level_name in ("IGCSE", "O Level")
-    sgrades = _syllabus_grades(level_name)
+    numeric = _uses_numeric_grading(doc)
+    sgrades = GRADES_NUMERIC if numeric else _syllabus_grades(level_name)
+    max_missing = _max_missing_trailing(level_name)
     prose_maxima = _prose_weighted_maxima(doc) if positional else None
     alevel_max = None if positional else _doc_alevel_max(doc)
 
@@ -659,7 +781,8 @@ def parse_syllabus(doc) -> list[SyllabusThreshold]:
 
             if positional:
                 parsed = _syllabus_row_positional(
-                    max_tok, grade_cells, sgrades, where, prose_maxima
+                    max_tok, grade_cells, sgrades, where, prose_maxima,
+                    max_missing=max_missing,
                 )
             elif single:
                 # A one-paper A Level route has no a* — a leading gap

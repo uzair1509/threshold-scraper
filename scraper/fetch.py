@@ -109,7 +109,8 @@ def collect_all(levels: list[str] | None = None) -> list[PaperDoc]:
     levels = levels or list(config.QUALIFICATIONS)
     out = []
     for level in levels:
-        for slug, series, year in config.SESSIONS:
+        for series, year in config.SESSIONS:
+            slug = config.session_slug(level, series, year)
             docs = list_documents(level, slug, series, year)
             print(f"  {level:8} {series} {year}: {len(docs)} documents")
             out.extend(docs)

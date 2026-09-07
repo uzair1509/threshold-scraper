@@ -81,8 +81,19 @@ SYLLABUS_ALLOWLIST = {
     "9693", "9694", "9695", "9696", "9699", "9705", "9706", "9715",
     "9716", "9717", "9718", "9719", "9844", "9868", "9897", "9898",
     "9980", "9990",
-    # IGCSE -- full directory, including the 9-1-graded syllabuses
-    # (0970-0995, 71xx) that parse.py previously could not read
+    # IGCSE -- full directory, including the 9-1-graded syllabuses that
+    # parse.py previously could not read. 28 of these are on the 9-1
+    # scale, not 27 as originally counted by hand: 0970, 0971, 0972,
+    # 0973, 0976, 0977, 0978, 0979, 0980, 0983, 0984, 0985, 0986, 0987,
+    # 0989, 0990, 0991, 0992, 0993, 0994, 0995, 7156, 7159, 7160, 7164,
+    # 7180, 7184, and 0772 (Cambridge IGCSE (9-1) English (as an
+    # Additional Language)) -- 0772 sits outside the 0970-0995/71xx
+    # ranges the original count was based on, and was only found because
+    # it surfaced structurally (via parse._uses_numeric_grading's "(9-1)"
+    # title marker) during the 2026-09-07 close-out load of the
+    # remaining non-numeric syllabuses. Which syllabuses use this scale
+    # is NOT reliably enumerable by code range or by this list -- see the
+    # note above GRADES_NUMERIC in parse.py.
     "0262", "0400", "0408", "0409", "0410", "0411", "0413", "0417",
     "0427", "0444", "0445", "0448", "0450", "0452", "0454", "0455",
     "0457", "0460", "0470", "0471", "0472", "0474", "0475", "0478",

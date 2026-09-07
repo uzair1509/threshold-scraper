@@ -53,6 +53,40 @@ same document also publishes full A Level rows — carries a weighted
 maximum below the largest A Level total there. A short row that is
 neither is a damaged A Level row and still raises. A document with no
 A Level rows at all is an AS-only syllabus, and every short row is AS.
+
+KNOWN GAPS
+----------
+As of the 2026-09-07 O-Level/IGCSE close-out load (904 documents
+processed, 1.0% failure rate — below the 10% not-loading threshold, so
+these were skipped and left in place rather than guessed at), seven
+syllabus codes fail to parse for specific individual sessions. Each is
+isolated to the session(s) named below; every other session for that
+same syllabus loaded cleanly (confirmed against the database, not
+assumed), so this is not a syllabus-wide gap:
+
+  - 0524 O/N 2023, M/J 2023, O/N 2022 (3 of its 5 published sessions);
+    0502 O/N 2023; 0500 F/M 2023; 0520 F/M 2022; 0530 F/M 2022 (one
+    session each) all raise "no syllabus combination rows found" —
+    parse_syllabus finds no row matching any combination shape this
+    module recognises. The raw table shape for these specific documents
+    has not been inspected yet.
+
+  - 0607 F/M 2022, combination [22, 42, 62]: "top boundary 243 exceeds
+    maximum 240 — columns are misaligned". The monotonic/bounded guard
+    above caught a real misread rather than emitting a plausible-but-
+    wrong number; the actual column layout of this document is
+    undiagnosed.
+
+  - 0606 F/M 2022, combination [12, 22]: "expected max + up to 8 grade
+    columns (A*/A/B/C/D/E/F/G), got 5 grade cells ['79', '58', '38',
+    '27', '16']" — a shorter row than any shape currently mapped, cause
+    unknown.
+
+Next step for any of these: `python -m scraper.run --inspect <code>`
+against the specific failing session to see the raw extracted table,
+then extend parse.py only once the shape is confirmed from those cells
+— per this project's standing rule, exclude and document rather than
+guess.
 """
 from __future__ import annotations
 
@@ -128,6 +162,17 @@ _IGCSE_SYLLABUS_GRADES = ("a*", "a", "b", "c", "d", "e", "f", "g")
 # (0980)' vs plain 'Cambridge IGCSE Mathematics ... (0580)' for the
 # unreformed syllabus — that string is the only reliable signal, since
 # the header row itself is unparseable (see the module docstring).
+#
+# As of the 2026-09-07 O-Level/IGCSE close-out load, 28 syllabuses have
+# been confirmed on this scale by this detector: the 27 originally
+# identified by manual count during the widening (0970-0995 minus a few
+# gaps, plus 7156/7159/7160/7164/7180/7184 — see config.SYLLABUS_ALLOWLIST)
+# and 0772 (Cambridge IGCSE (9-1) English (as an Additional Language)),
+# found only because it surfaced structurally during the non-numeric
+# reload — it was never in the original manually-typed list. The manual
+# count was therefore wrong by one; trust `_uses_numeric_grading` (the
+# marker check below), not any hand-maintained enumeration of codes, as
+# the source of truth for which syllabuses use this scale.
 GRADES_NUMERIC = ("9", "8", "7", "6", "5", "4", "3", "2", "1")
 _NUMERIC_SCALE_MARKER = re.compile(r"\(9[–\-]1\)")
 

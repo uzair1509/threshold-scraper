@@ -1,5 +1,5 @@
 """
-Regression test for load._component_fields — the component-code -> (paper,
+Regression test for components.component_fields — the component-code -> (paper,
 variant, name) mapping.
 
 This is the exact logic that wrote "Paper 0 variant N" / paper_number 0 for
@@ -14,10 +14,8 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-os.environ.setdefault("SUPABASE_URL", "http://localhost:0")
-os.environ.setdefault("SUPABASE_SERVICE_KEY", "test-only-not-used")
 
-from scraper.load import _component_fields  # noqa: E402
+from scraper.components import component_fields as _component_fields  # noqa: E402
 
 
 # --- the client, transcribed from src/lib/combinations.js ---------------

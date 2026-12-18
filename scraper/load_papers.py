@@ -12,6 +12,7 @@ from collections import defaultdict
 from supabase import create_client
 
 from . import papers
+from .dbutil import fetch_all
 
 _sb = None
 
@@ -31,12 +32,12 @@ def sb():
 
 def _component_index() -> dict[tuple[str, str], int]:
     """(syllabus_code, component_code) -> component id"""
-    rows = sb().table("components").select("id, syllabus_code, component_code").execute().data
+    rows = fetch_all(sb(), "components", "id, syllabus_code, component_code")
     return {(r["syllabus_code"], r["component_code"]): r["id"] for r in rows}
 
 
 def _components_by_syllabus() -> dict[str, list[int]]:
-    rows = sb().table("components").select("id, syllabus_code").execute().data
+    rows = fetch_all(sb(), "components", "id, syllabus_code")
     out = defaultdict(list)
     for r in rows:
         out[r["syllabus_code"]].append(r["id"])
@@ -45,7 +46,7 @@ def _components_by_syllabus() -> dict[str, list[int]]:
 
 def _session_index() -> dict[tuple[str, int], int]:
     """(series, year) -> session id"""
-    rows = sb().table("exam_sessions").select("id, series, year").execute().data
+    rows = fetch_all(sb(), "exam_sessions", "id, series, year")
     return {(r["series"], r["year"]): r["id"] for r in rows}
 
 

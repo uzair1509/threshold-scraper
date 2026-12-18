@@ -24,6 +24,9 @@ from collections import defaultdict
 
 from supabase import create_client
 
+from .components import component_fields
+from .dbutil import fetch_all
+
 _url = os.environ.get("SUPABASE_URL")
 _key = os.environ.get("SUPABASE_SERVICE_KEY")
 
@@ -64,51 +67,6 @@ def component_id(syllabus_code: str, component_code: str) -> int | None:
 
 
 # --- writes ------------------------------------------------------------
-
-# Component-code shape. The SEQUENTIAL vs PAPER+VARIANT decision is the
-# regex from src/lib/combinations.js in the client (isSequentialComponent),
-# ported not reinvented — a 0X code is a standalone component, never
-# "<paper><variant>". That distinction is the whole fix: the old code did
-# int(code[0]) / int(code[1]) unconditionally and wrote name
-# "Paper 0 variant N" for every 01-09 component in the A-Level load. 0X
-# codes are pervasive in O Level / IGCSE (speaking tests, coursework,
-# portfolios, orals), so it had to be fixed before this load.
-_SEQUENTIAL_CODE = re.compile(r"^0[0-9]$")          # 01-09: a standalone component
-_PAPER_VARIANT_CODE = re.compile(r"^[1-9][0-9]$")   # NM: paper N, zonal variant M
-
-
-def _component_fields(code: str) -> dict:
-    """paper_number / variant / name for a Cambridge component code.
-
-      01-09  standalone component (speaking test, coursework, portfolio,
-             oral). There is no "Paper 0" and 02/03/04 within one syllabus
-             are different components, not variants of one paper — so
-             name is BLANK; the client builds the label from the code
-             itself via paperLabel(). paper_number / variant keep the
-             positional digits only to stay byte-identical to the rows the
-             2026-09-02 cleanup left in place (name='', paper_number 0,
-             variant = 2nd digit) — nothing reads them for a 0X code.
-      N0     paper N with no zonal variant (50, 60)  -> "Paper N"
-      NM     paper N, zonal variant M                -> "Paper N variant M"
-
-    `name` is never NULL (the column is NOT NULL); an unrecognised shape
-    — letter suffix, single digit, 3+ digits, none of which occur in
-    Cambridge's data per the harvest — degrades to "Paper <code>" rather
-    than crashing the load on int('A').
-    """
-    s = str(code)
-    paper = int(s[0]) if s[:1].isdigit() else None
-    variant = int(s[1]) if len(s) > 1 and s[1].isdigit() else None
-
-    if _SEQUENTIAL_CODE.match(s):
-        return {"paper_number": paper, "variant": variant, "name": ""}
-    if variant:  # NM — a real zonal variant (variant 0 falls through)
-        return {"paper_number": paper, "variant": variant,
-                "name": f"Paper {paper} variant {variant}"}
-    # N0, single digit, or unrecognised: a paper with no zonal variant
-    return {"paper_number": paper, "variant": variant,
-            "name": f"Paper {paper}" if paper is not None else f"Paper {s}"}
-
 
 _KNOWN_LEVELS = {"A Level", "AS Level", "O Level", "IGCSE"}
 _TITLE_PREFIX = re.compile(r"^Cambridge (International )?(IGCSE|O Level|AS & A Level|A Level)\s+", re.I)
@@ -176,7 +134,7 @@ def ensure_components(rows) -> int:
         payload.append({
             "syllabus_code": syl,
             "component_code": comp,
-            **_component_fields(comp),
+            **component_fields(comp),
             "max_raw_mark": max_mark,
             "verified": True,
         })
@@ -304,35 +262,10 @@ def _assert_no_collisions(payload) -> None:
         seen[key] = row["weighted_mark"]
 
 
-def _fetch_all(table: str, columns: str, order_by: tuple[str, ...]) -> list[dict]:
-    """Every row from `table`, not just PostgREST's first page.
-
-    A bare .select() is capped server-side (1000 rows by default), so
-    anything counting rows off one has to page or it silently describes
-    only that first page. coverage_report did exactly that: it reported
-    9702 at 153 level-A rows when the table held 504, and dropped 9702's
-    40 AS rows entirely because they sat past the cap. Ordering by a
-    unique key keeps rows from shifting between page requests.
-    """
-    page = 1000
-    start = 0
-    rows: list[dict] = []
-    while True:
-        q = sb.table(table).select(columns, count="exact")
-        for col in order_by:
-            q = q.order(col)
-        chunk = q.range(start, start + page - 1).execute()
-        rows.extend(chunk.data)
-        total = chunk.count
-        if not chunk.data or (total is not None and len(rows) >= total):
-            return rows
-        start += page
-
-
 def coverage_report() -> None:
     """What you actually have. Run after every load."""
-    rows = _fetch_all(
-        "component_thresholds",
+    rows = fetch_all(
+        sb, "component_thresholds",
         "component_id, components(syllabus_code)",
         ("component_id", "session_id", "grade"),
     )
@@ -347,8 +280,8 @@ def coverage_report() -> None:
         print(f"  {syl}: {n}")
     print(f"  total: {sum(by_syl.values())}")
 
-    srows = _fetch_all(
-        "syllabus_thresholds",
+    srows = fetch_all(
+        sb, "syllabus_thresholds",
         "syllabus_code, level, components, max_weighted_mark",
         ("syllabus_code", "session_id", "components", "grade"),
     )

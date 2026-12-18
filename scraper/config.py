@@ -114,6 +114,9 @@ SYLLABUS_ALLOWLIST = {
     "4024", "4037", "4040", "5014", "5038", "5054", "5070", "5090",
     "5129", "5180", "6043", "6065", "6090", "6130", "7094", "7096",
     "7100", "7115", "7707",
+    # First seen in the M/J 2027 timetables (7081 is the recoded 7115; 0264 and
+    # 0774 the recoded 0450 and 0986; the rest are new). 0523 was already listed.
+    "7081", "0264", "0774", "0266", "0479", "0716", "9866",
 }
 
 CACHE_DIR = "cache"
